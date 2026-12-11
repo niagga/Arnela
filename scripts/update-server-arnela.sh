@@ -25,6 +25,9 @@ set -euo pipefail
 : "${GIT_REF:=main}"
 : "${COMPOSE_FILE:=docker-compose.prod.yml}"
 : "${ENV_FILE:=.env.prod}"
+# Project name de Compose: sin esto Compose lo deriva del directorio ("arnela") y choca con
+# los container_name existentes -> "Conflict. The container name /arnela-redis is already in use".
+: "${COMPOSE_PROJECT:=arnela-prod}"
 # Puerto del contenedor nginx publicado al host (docker-compose.prod.yml: "8101:80").
 # go-api NO publica 8080, por eso el health del backend se consulta dentro del contenedor.
 : "${NGINX_PORT:=8101}"
@@ -64,23 +67,23 @@ git checkout "$GIT_REF"
 git pull --ff-only origin "$GIT_REF"
 echo "==> Commit desplegado: $(git --no-pager log --oneline -1)"
 
-echo "==> docker compose up -d --build"
-if ! docker compose -f "$COMPOSE_FILE" --env-file "$ENV_FILE" up -d --build \
+echo "==> docker compose -p $COMPOSE_PROJECT up -d --build"
+if ! docker compose -p "$COMPOSE_PROJECT" -f "$COMPOSE_FILE" --env-file "$ENV_FILE" up -d --build \
         --wait --wait-timeout 300; then
     echo "--- estado tras el fallo ---" >&2
-    docker compose -f "$COMPOSE_FILE" --env-file "$ENV_FILE" ps >&2 || true
-    docker compose -f "$COMPOSE_FILE" --env-file "$ENV_FILE" logs --tail 60 go-api >&2 || true
+    docker compose -p "$COMPOSE_PROJECT" -f "$COMPOSE_FILE" --env-file "$ENV_FILE" ps >&2 || true
+    docker compose -p "$COMPOSE_PROJECT" -f "$COMPOSE_FILE" --env-file "$ENV_FILE" logs --tail 60 go-api >&2 || true
     die "docker compose up falló o un servicio no quedó sano (ver logs arriba)"
 fi
 
 echo "==> Estado de contenedores"
-docker compose -f "$COMPOSE_FILE" --env-file "$ENV_FILE" ps
+docker compose -p "$COMPOSE_PROJECT" -f "$COMPOSE_FILE" --env-file "$ENV_FILE" ps
 
 echo "==> Health del backend (dentro del contenedor)"
-docker compose -f "$COMPOSE_FILE" --env-file "$ENV_FILE" exec -T go-api \
+docker compose -p "$COMPOSE_PROJECT" -f "$COMPOSE_FILE" --env-file "$ENV_FILE" exec -T go-api \
     wget -qO- http://localhost:8080/health >/dev/null || die "GET /health falló dentro de go-api"
 echo "    /health OK"
-docker compose -f "$COMPOSE_FILE" --env-file "$ENV_FILE" exec -T go-api \
+docker compose -p "$COMPOSE_PROJECT" -f "$COMPOSE_FILE" --env-file "$ENV_FILE" exec -T go-api \
     wget -qO- http://localhost:8080/readiness >/dev/null || die "GET /readiness falló dentro de go-api"
 echo "    /readiness OK"
 
@@ -89,7 +92,7 @@ curl -fsS -o /dev/null -w "    GET /health -> %{http_code}\n" "http://127.0.0.1:
     || die "nginx no responde /health en 127.0.0.1:${NGINX_PORT}"
 
 echo "==> Versión de migraciones aplicada"
-docker compose -f "$COMPOSE_FILE" --env-file "$ENV_FILE" exec -T postgres \
+docker compose -p "$COMPOSE_PROJECT" -f "$COMPOSE_FILE" --env-file "$ENV_FILE" exec -T postgres \
     psql -U "$DB_USER_ENV" -d "$DB_NAME_ENV" -tAc "SELECT version, dirty FROM schema_migrations;" \
     | sed 's/^/    version|dirty: /' \
     || die "no se pudo leer schema_migrations"
