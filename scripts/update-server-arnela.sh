@@ -45,7 +45,7 @@ http_code() {
     if have curl; then
         curl -fsS -o /dev/null -w '%{http_code}' --max-time 15 "$url" 2>/dev/null
     elif have wget; then
-        wget -qO /dev/null --timeout=15 --server-response "$url" 2>&1 \
+        wget -O /dev/null --timeout=15 --server-response "$url" 2>&1 \
             | awk '/^ *HTTP\//{c=$2} END{print c}'
     else
         echo "no-http-client"
@@ -104,9 +104,10 @@ docker compose -p "$COMPOSE_PROJECT" -f "$COMPOSE_FILE" --env-file "$ENV_FILE" e
 echo "    /readiness OK"
 
 echo "==> Health vía nginx del contenedor (host:${NGINX_PORT})"
-CODE="$(http_code "http://127.0.0.1:${NGINX_PORT}/health")"
-echo "    GET /health -> ${CODE}"
-[[ "$CODE" == "200" ]] || die "nginx no responde 200 en 127.0.0.1:${NGINX_PORT} (código: ${CODE})"
+# `|| true` para que un fallo del cliente HTTP llegue al die con su motivo y no aborte en silencio (set -e).
+CODE="$(http_code "http://127.0.0.1:${NGINX_PORT}/health" || true)"
+echo "    GET /health -> ${CODE:-sin-respuesta}"
+[[ "$CODE" == "200" ]] || die "nginx no responde 200 en 127.0.0.1:${NGINX_PORT} (código: ${CODE:-sin-respuesta})"
 
 echo "==> Versión de migraciones aplicada"
 docker compose -p "$COMPOSE_PROJECT" -f "$COMPOSE_FILE" --env-file "$ENV_FILE" exec -T postgres \
@@ -116,9 +117,9 @@ docker compose -p "$COMPOSE_PROJECT" -f "$COMPOSE_FILE" --env-file "$ENV_FILE" e
 
 if [[ -n "$PUBLIC_URL" ]]; then
     echo "==> Comprobación pública por TLS: $PUBLIC_URL"
-    CODE="$(http_code "$PUBLIC_URL/health")"
-    echo "    GET /health -> ${CODE}"
-    [[ "$CODE" == "200" ]] || die "no responde 200 en $PUBLIC_URL/health (código: ${CODE}; revisa DNS, forwards 80/443 del router y el proxy del host)"
+    CODE="$(http_code "$PUBLIC_URL/health" || true)"
+    echo "    GET /health -> ${CODE:-sin-respuesta}"
+    [[ "$CODE" == "200" ]] || die "no responde 200 en $PUBLIC_URL/health (código: ${CODE:-sin-respuesta}; revisa DNS, forwards 80/443 del router y el proxy del host)"
 fi
 
 echo "==> Listo (Arnela)."
