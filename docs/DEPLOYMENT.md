@@ -20,6 +20,69 @@ Nginx (:80/443)
 
 Todos los servicios corren en contenedores Docker conectados a la red interna `arnela-network`. Solo Nginx expone puertos al host.
 
+## Topología desplegada hoy (DuckDNS + Nginx Proxy Manager + router doméstico)
+
+El entorno real de producción no termina TLS en el Nginx del repo: hay un **proxy del host** por delante.
+
+```
+Internet
+  │  DNS: arnelagabinete.duckdns.org → IP pública dinámica del router
+  ▼
+Router (Vodafone)  ── NAT TCP 80  ─┐
+                   ── NAT TCP 443 ─┤   ← AMBOS puertos son obligatorios
+  ▼                                 │
+Host :80/:443  Nginx Proxy Manager (openresty, TLS Let's Encrypt)
+  │  Proxy Host: arnelagabinete.duckdns.org → http://192.168.1.100:8101
+  ▼
+Host :8101  nginx del repo (contenedor `arnela-nginx`)
+  ├── /api/, /swagger/, /health → go-api:8080 (solo red interna)
+  └── /                → frontend:3000
+```
+
+Consecuencias operativas:
+
+- **Los dos forwards del router (80 y 443) tienen que existir y apuntar al host del proxy.** Si falta el de 443, el sitio queda caído con esta firma exacta: `http://` responde un `301 → https://` y el navegador no conecta (`ERR_CONNECTION_REFUSED`). Es el fallo más probable tras un reinicio o actualización de firmware del router.
+- **El puerto 80 debe seguir abierto**: Nginx Proxy Manager lo usa para el desafío HTTP-01 de Let's Encrypt y para el redirect a HTTPS.
+- En el router conviene fijar la IP del host (DHCP reservation) para que el forward no apunte a una IP vieja.
+- `CORS_ORIGINS` y `NEXT_PUBLIC_API_URL` deben corresponder al **origen público** (`https://arnelagabinete.duckdns.org` y `/api/v1`). En el despliegue actual `NEXT_PUBLIC_API_URL=/api/v1` (relativo, mismo origen), que evita acoplar el build al hostname; cualquier cambio a URL absoluta obliga a rebuild del frontend.
+- El certificado lo renueva Nginx Proxy Manager (no el contenedor `arnela-nginx`). Comprobar la fecha de expiración tras cada deploy:
+
+```bash
+echo | openssl s_client -connect arnelagabinete.duckdns.org:443 \
+  -servername arnelagabinete.duckdns.org 2>/dev/null \
+  | openssl x509 -noout -subject -dates
+```
+
+## Preflight y verificación post-deploy
+
+Antes de desplegar, comprobar desde el host de producción:
+
+```bash
+ss -ltnp | grep -E ':(80|443|8101)\b'          # proxy del host y nginx del repo escuchando
+docker compose -f docker-compose.prod.yml ps    # stack previo sano
+df -h /DATA                                    # espacio para build + volúmenes
+test -f .env.prod && echo '.env.prod presente' # nunca debe estar en git
+```
+
+Y desde fuera de la red local, que el router sí publica ambos puertos:
+
+```bash
+curl -sS -o /dev/null -w 'http  -> %{http_code}\n'  http://arnelagabinete.duckdns.org/
+curl -sS -o /dev/null -w 'https -> %{http_code}\n' https://arnelagabinete.duckdns.org/health
+```
+
+El deploy automatizado usa `scripts/update-server-arnela.sh` (git fetch/pull + `docker compose up --wait` + health dentro del contenedor + `schema_migrations`). Verifica estos invariantes al terminar:
+
+| Comprobación | Comando | Esperado |
+|---|---|---|
+| Contenedores sanos | `docker compose -f docker-compose.prod.yml ps` | `postgres`, `redis`, `go-api` en `healthy` |
+| API viva | `docker compose ... exec -T go-api wget -qO- http://localhost:8080/health` | `"status":"healthy"` con `database` y `redis` conectados |
+| Frontend servido | `curl -fsS -o /dev/null -w %{http_code} http://127.0.0.1:8101/` | `200` |
+| Migraciones | `docker exec arnela-postgres psql -U arnela_user -d arnela_db -tAc 'SELECT version, dirty FROM schema_migrations;'` | última versión del repo, `dirty = f` |
+| Público por TLS | `curl -fsS -o /dev/null -w %{http_code} https://arnelagabinete.duckdns.org/health` | `200` |
+
+Rollback: `git checkout <commit anterior> && docker compose -f docker-compose.prod.yml --env-file .env.prod up -d --build`. Las migraciones **no** se revierten solas; si el deploy incluye una migración destructiva, restaurar antes el backup (ver runbook de backups).
+
 ## Pre-requisitos
 
 - Docker y Docker Compose instalados en el servidor
@@ -296,6 +359,13 @@ Next.js intenta crear enlaces simbólicos al copiar trazas al directorio `standa
 1. Verificar `NEXT_PUBLIC_API_URL` en `.env.prod`: debe ser la URL que el navegador del usuario puede alcanzar
 2. Verificar `CORS_ORIGINS`: debe coincidir exactamente con el origen del frontend (sin trailing slash)
 3. Rebuild del frontend tras cambiar `NEXT_PUBLIC_API_URL` (es un build arg)
+
+### El sitio redirige a HTTPS y no carga (`ERR_CONNECTION_REFUSED`)
+
+1. `curl -sSI http://arnelagabinete.duckdns.org/` → si responde `301` a `https://…`, el proxy del host y el forward del puerto 80 funcionan.
+2. `bash -c 'cat < /dev/null > /dev/tcp/arnelagabinete.duckdns.org/443'` → si falla, el router **no está publicando 443**: añadir/arreglar la regla NAT `TCP 443 → IP del host:443`.
+3. Comprobar que el proxy del host responde en local: `echo | openssl s_client -connect 127.0.0.1:443 -servername arnelagabinete.duckdns.org` y que el forward apunta a `:8101`.
+4. Si el 443 se cae solo cada cierto tiempo, revisar reinicios/firmware del router o una regla UPnP que caduca: crear la regla manual y fijar la IP del host.
 
 ### Migraciones fallan
 

@@ -10,7 +10,13 @@
 # Uso típico vía SSH:
 #   ssh -i "$HOME/.ssh/tu_clave" user@host 'bash -s' < scripts/update-server-arnela.sh
 #
+# Overrides:
+#   export ARNELA_DIR=/DATA/AppData/Arnela GIT_REF=main NGINX_PORT=8101 \
+#          PUBLIC_URL=https://arnelagabinete.duckdns.org
+#
 # Requisitos: git, Docker Compose v2, .env.prod en ARNELA_DIR.
+#
+# Sale con código != 0 si el deploy no queda sano: no oculta fallos con `|| true`.
 
 set -euo pipefail
 
@@ -19,6 +25,21 @@ set -euo pipefail
 : "${GIT_REF:=main}"
 : "${COMPOSE_FILE:=docker-compose.prod.yml}"
 : "${ENV_FILE:=.env.prod}"
+# Puerto del contenedor nginx publicado al host (docker-compose.prod.yml: "8101:80").
+# go-api NO publica 8080, por eso el health del backend se consulta dentro del contenedor.
+: "${NGINX_PORT:=8101}"
+# URL pública opcional (TLS en el proxy del host). Vacía = se omite la comprobación externa.
+: "${PUBLIC_URL:=}"
+
+die() { echo "ERROR: $*" >&2; exit 1; }
+
+if [[ ! -d "$ARNELA_DIR" ]]; then
+    echo "ERROR: no existe ARNELA_DIR=$ARNELA_DIR" >&2
+    echo "       Clones encontrados bajo /DATA/AppData (las mayúsculas importan):" >&2
+    ls -d /DATA/AppData/*[Aa]rnela* 2>/dev/null | sed 's/^/         /' >&2 || true
+    echo "       Reintenta con: export ARNELA_DIR=<ruta correcta>" >&2
+    exit 1
+fi
 
 cd "$ARNELA_DIR"
 
@@ -26,15 +47,14 @@ echo "==> Directorio: $(pwd)"
 echo "==> Rama/ref: $GIT_REF"
 echo "==> Compose: $COMPOSE_FILE"
 
-if [[ ! -f "$COMPOSE_FILE" ]]; then
-  echo "Error: no se encuentra $COMPOSE_FILE en $ARNELA_DIR" >&2
-  exit 1
-fi
+[[ -f "$COMPOSE_FILE" ]] || die "no se encuentra $COMPOSE_FILE en $ARNELA_DIR"
+[[ -f "$ENV_FILE" ]] || die "falta $ENV_FILE (variables de producción)"
 
-if [[ ! -f "$ENV_FILE" ]]; then
-  echo "Error: falta $ENV_FILE (variables de producción)." >&2
-  exit 1
-fi
+# Credenciales de Postgres para la verificación de migraciones (nunca se imprimen).
+DB_USER_ENV="$(sed -n 's/^DB_USER=//p' "$ENV_FILE" | tail -1)"
+DB_NAME_ENV="$(sed -n 's/^DB_NAME=//p' "$ENV_FILE" | tail -1)"
+DB_USER_ENV="${DB_USER_ENV:-arnela_user}"
+DB_NAME_ENV="${DB_NAME_ENV:-arnela_db}"
 
 echo "==> git fetch"
 git fetch --all --prune
@@ -42,15 +62,42 @@ git fetch --all --prune
 echo "==> git checkout $GIT_REF && pull"
 git checkout "$GIT_REF"
 git pull --ff-only origin "$GIT_REF"
+echo "==> Commit desplegado: $(git --no-pager log --oneline -1)"
 
 echo "==> docker compose up -d --build"
-docker compose -f "$COMPOSE_FILE" --env-file "$ENV_FILE" up -d --build
+if ! docker compose -f "$COMPOSE_FILE" --env-file "$ENV_FILE" up -d --build \
+        --wait --wait-timeout 300; then
+    echo "--- estado tras el fallo ---" >&2
+    docker compose -f "$COMPOSE_FILE" --env-file "$ENV_FILE" ps >&2 || true
+    docker compose -f "$COMPOSE_FILE" --env-file "$ENV_FILE" logs --tail 60 go-api >&2 || true
+    die "docker compose up falló o un servicio no quedó sano (ver logs arriba)"
+fi
 
 echo "==> Estado de contenedores"
-docker compose -f "$COMPOSE_FILE" ps
+docker compose -f "$COMPOSE_FILE" --env-file "$ENV_FILE" ps
 
-echo "==> Health (backend en el host)"
-curl -sS -o /dev/null -w "GET /health -> %{http_code}\n" http://127.0.0.1:8080/health || true
-curl -sS -o /dev/null -w "GET /readiness -> %{http_code}\n" http://127.0.0.1:8080/readiness || true
+echo "==> Health del backend (dentro del contenedor)"
+docker compose -f "$COMPOSE_FILE" --env-file "$ENV_FILE" exec -T go-api \
+    wget -qO- http://localhost:8080/health >/dev/null || die "GET /health falló dentro de go-api"
+echo "    /health OK"
+docker compose -f "$COMPOSE_FILE" --env-file "$ENV_FILE" exec -T go-api \
+    wget -qO- http://localhost:8080/readiness >/dev/null || die "GET /readiness falló dentro de go-api"
+echo "    /readiness OK"
+
+echo "==> Health vía nginx del contenedor (host:${NGINX_PORT})"
+curl -fsS -o /dev/null -w "    GET /health -> %{http_code}\n" "http://127.0.0.1:${NGINX_PORT}/health" \
+    || die "nginx no responde /health en 127.0.0.1:${NGINX_PORT}"
+
+echo "==> Versión de migraciones aplicada"
+docker compose -f "$COMPOSE_FILE" --env-file "$ENV_FILE" exec -T postgres \
+    psql -U "$DB_USER_ENV" -d "$DB_NAME_ENV" -tAc "SELECT version, dirty FROM schema_migrations;" \
+    | sed 's/^/    version|dirty: /' \
+    || die "no se pudo leer schema_migrations"
+
+if [[ -n "$PUBLIC_URL" ]]; then
+    echo "==> Comprobación pública por TLS: $PUBLIC_URL"
+    curl -fsS -o /dev/null -w "    GET /health -> %{http_code}\n" --max-time 15 "$PUBLIC_URL/health" \
+        || die "no responde $PUBLIC_URL/health (revisa DNS, forward 80/443 del router y el proxy del host)"
+fi
 
 echo "==> Listo (Arnela)."
