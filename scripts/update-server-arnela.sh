@@ -36,6 +36,22 @@ set -euo pipefail
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 
+have() { command -v "$1" >/dev/null 2>&1; }
+
+# Código HTTP de una URL. Usa curl si está; si no, wget (GNU o busybox/alpine).
+# Ningún check de salud puede depender de que exista un cliente HTTP concreto.
+http_code() {
+    local url="$1"
+    if have curl; then
+        curl -fsS -o /dev/null -w '%{http_code}' --max-time 15 "$url" 2>/dev/null
+    elif have wget; then
+        wget -qO /dev/null --timeout=15 --server-response "$url" 2>&1 \
+            | awk '/^ *HTTP\//{c=$2} END{print c}'
+    else
+        echo "no-http-client"
+    fi
+}
+
 if [[ ! -d "$ARNELA_DIR" ]]; then
     echo "ERROR: no existe ARNELA_DIR=$ARNELA_DIR" >&2
     echo "       Clones encontrados bajo /DATA/AppData (las mayúsculas importan):" >&2
@@ -88,8 +104,9 @@ docker compose -p "$COMPOSE_PROJECT" -f "$COMPOSE_FILE" --env-file "$ENV_FILE" e
 echo "    /readiness OK"
 
 echo "==> Health vía nginx del contenedor (host:${NGINX_PORT})"
-curl -fsS -o /dev/null -w "    GET /health -> %{http_code}\n" "http://127.0.0.1:${NGINX_PORT}/health" \
-    || die "nginx no responde /health en 127.0.0.1:${NGINX_PORT}"
+CODE="$(http_code "http://127.0.0.1:${NGINX_PORT}/health")"
+echo "    GET /health -> ${CODE}"
+[[ "$CODE" == "200" ]] || die "nginx no responde 200 en 127.0.0.1:${NGINX_PORT} (código: ${CODE})"
 
 echo "==> Versión de migraciones aplicada"
 docker compose -p "$COMPOSE_PROJECT" -f "$COMPOSE_FILE" --env-file "$ENV_FILE" exec -T postgres \
@@ -99,8 +116,9 @@ docker compose -p "$COMPOSE_PROJECT" -f "$COMPOSE_FILE" --env-file "$ENV_FILE" e
 
 if [[ -n "$PUBLIC_URL" ]]; then
     echo "==> Comprobación pública por TLS: $PUBLIC_URL"
-    curl -fsS -o /dev/null -w "    GET /health -> %{http_code}\n" --max-time 15 "$PUBLIC_URL/health" \
-        || die "no responde $PUBLIC_URL/health (revisa DNS, forward 80/443 del router y el proxy del host)"
+    CODE="$(http_code "$PUBLIC_URL/health")"
+    echo "    GET /health -> ${CODE}"
+    [[ "$CODE" == "200" ]] || die "no responde 200 en $PUBLIC_URL/health (código: ${CODE}; revisa DNS, forwards 80/443 del router y el proxy del host)"
 fi
 
 echo "==> Listo (Arnela)."
